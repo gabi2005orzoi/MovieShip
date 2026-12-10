@@ -37,10 +37,10 @@ export function SearchBar({
       <div className="relative flex-1">
         <input
           type="text"
-          placeholder="Search movies..."
+          placeholder="Search movies & series..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          aria-label="Search movies"
+          aria-label="Search movies and series"
           className="w-full rounded-sm border border-neutral-800 bg-neutral-950 px-3 py-2 pr-8 text-sm text-neutral-100 placeholder-neutral-500 transition-colors focus:border-yellow-400 focus:outline-none"
         />
         {query && (

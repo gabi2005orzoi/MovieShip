@@ -17,7 +17,7 @@ export function Navbar({ rightSlot }: NavbarProps) {
             src="/logo.png"
             alt=""
             aria-hidden="true"
-            className="h-12 w-12q shrink-0 object-contain"
+            className="h-12 w-12 shrink-0 object-contain"
           />
           <span>
             Movie<span className="text-yellow-400">Ship</span>

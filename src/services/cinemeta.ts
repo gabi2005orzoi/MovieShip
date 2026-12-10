@@ -1,7 +1,23 @@
-import type { Movie } from "../types/movie";
+import type { Episode, MediaType, Movie } from "../types/movie";
+
+interface RawCinemetaVideo {
+  id?: unknown;
+  name?: unknown;
+  title?: unknown;
+  season?: unknown;
+  episode?: unknown;
+  number?: unknown;
+  overview?: unknown;
+  description?: unknown;
+  thumbnail?: unknown;
+  released?: unknown;
+  firstAired?: unknown;
+  rating?: unknown;
+}
 
 interface RawCinemetaMovie {
   id?: unknown;
+  type?: unknown;
   name?: unknown;
   poster?: unknown;
   background?: unknown;
@@ -15,6 +31,7 @@ interface RawCinemetaMovie {
   cast?: unknown;
   moviedb_id?: unknown;
   description?: unknown;
+  videos?: unknown;
 }
 
 interface CinemetaCatalogResponse {
@@ -31,7 +48,6 @@ interface CacheEntry<T> {
 }
 
 const CINEMETA_BASE = "https://v3-cinemeta.strem.io";
-const CINEMETA_CATALOG_URL = `${CINEMETA_BASE}/catalog/movie/top`;
 const REQUEST_TIMEOUT_MS = 12000;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -59,21 +75,33 @@ function toStringArray(value: unknown): string[] | undefined {
 
 function normalizeRating(value: unknown): string | undefined {
   const raw =
-    typeof value === "number"
-      ? String(value)
-      : toNonEmptyString(value);
+    typeof value === "number" ? String(value) : toNonEmptyString(value);
   if (!raw || !/^\d+(\.\d+)?$/.test(raw)) {
     return undefined;
   }
   return Number(raw) > 0 ? raw : undefined;
 }
 
-function normalizeTmdbId(value: unknown): number | undefined {
+function toPositiveInt(value: unknown): number | undefined {
   if (typeof value !== "number" && typeof value !== "string") {
+    return undefined;
+  }
+  if (typeof value === "string" && !value.trim()) {
     return undefined;
   }
   const coerced = Number(value);
   return Number.isInteger(coerced) && coerced > 0 ? coerced : undefined;
+}
+
+function toNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== "number" && typeof value !== "string") {
+    return undefined;
+  }
+  if (typeof value === "string" && !value.trim()) {
+    return undefined;
+  }
+  const coerced = Number(value);
+  return Number.isInteger(coerced) && coerced >= 0 ? coerced : undefined;
 }
 
 function normalizeReleaseInfo(
@@ -90,7 +118,66 @@ function normalizeReleaseInfo(
   return toNonEmptyString(year);
 }
 
-function normalizeMovie(raw: RawCinemetaMovie | undefined): Movie | null {
+function normalizeEpisodes(rawVideos: unknown): Episode[] | undefined {
+  if (!Array.isArray(rawVideos)) {
+    return undefined;
+  }
+
+  const seen = new Set<string>();
+  const parsed: Episode[] = [];
+
+  for (const entry of rawVideos) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const v = entry as RawCinemetaVideo;
+    const season = toNonNegInt(v.season);
+    const episode = toPositiveInt(v.episode ?? v.number);
+    if (season === undefined || episode === undefined) {
+      continue;
+    }
+
+    const key = `${season}:${episode}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+
+    parsed.push({
+      id: toNonEmptyString(v.id) ?? key,
+      season,
+      episode,
+      title:
+        toNonEmptyString(v.name) ??
+        toNonEmptyString(v.title) ??
+        `Episode ${episode}`,
+      overview: toNonEmptyString(v.overview) ?? toNonEmptyString(v.description),
+      thumbnail: toNonEmptyString(v.thumbnail),
+      released: toNonEmptyString(v.released) ?? toNonEmptyString(v.firstAired),
+      rating: normalizeRating(v.rating),
+    });
+  }
+
+  if (parsed.length === 0) {
+    return undefined;
+  }
+
+  const hasRegularSeasons = parsed.some((ep) => ep.season >= 1);
+  const filtered = hasRegularSeasons
+    ? parsed.filter((ep) => ep.season >= 1)
+    : parsed;
+
+  filtered.sort((a, b) =>
+    a.season !== b.season ? a.season - b.season : a.episode - b.episode,
+  );
+
+  return filtered;
+}
+
+function normalizeMovie(
+  raw: RawCinemetaMovie | undefined,
+  fallbackType: MediaType,
+): Movie | null {
   if (!raw) {
     return null;
   }
@@ -101,10 +188,13 @@ function normalizeMovie(raw: RawCinemetaMovie | undefined): Movie | null {
     return null;
   }
 
+  const type: MediaType =
+    raw.type === "series" || raw.type === "movie" ? raw.type : fallbackType;
   const genres = toStringArray(raw.genres) ?? toStringArray(raw.genre);
 
   return {
     id,
+    type,
     name,
     poster: toNonEmptyString(raw.poster),
     background: toNonEmptyString(raw.background),
@@ -114,8 +204,9 @@ function normalizeMovie(raw: RawCinemetaMovie | undefined): Movie | null {
     genres,
     director: toStringArray(raw.director),
     cast: toStringArray(raw.cast),
-    moviedb_id: normalizeTmdbId(raw.moviedb_id),
+    moviedb_id: toPositiveInt(raw.moviedb_id),
     description: toNonEmptyString(raw.description),
+    episodes: type === "series" ? normalizeEpisodes(raw.videos) : undefined,
   };
 }
 
@@ -154,6 +245,7 @@ async function fetchWithTimeout(
 
 async function fetchCatalog(
   url: string,
+  type: MediaType,
   signal?: AbortSignal,
   bypassCache = false,
 ): Promise<Movie[]> {
@@ -166,40 +258,51 @@ async function fetchCatalog(
 
   const response = await fetchWithTimeout(url, signal);
   if (!response.ok) {
-    throw new Error("Failed to load movies. Please try again.");
+    throw new Error(
+      type === "series"
+        ? "Failed to load series. Please try again."
+        : "Failed to load movies. Please try again.",
+    );
   }
 
   const data: CinemetaCatalogResponse = await response.json();
   const seenIds = new Set<string>();
-  const movies: Movie[] = [];
+  const items: Movie[] = [];
 
   for (const item of data.metas ?? []) {
-    const normalized = normalizeMovie(item);
+    const normalized = normalizeMovie(item, type);
     if (normalized && !seenIds.has(normalized.id)) {
       seenIds.add(normalized.id);
-      movies.push(normalized);
+      items.push(normalized);
     }
   }
 
   catalogCache.set(url, {
     expiresAt: Date.now() + CACHE_TTL_MS,
-    data: movies,
+    data: items,
   });
 
-  return movies;
+  return items;
 }
 
-/** Fetches the top popular movies from Cinemeta. */
-export async function getTopMovies(
+/** Fetches the top popular movies or series from Cinemeta. */
+export async function getTopCatalog(
+  type: MediaType,
   signal?: AbortSignal,
   bypassCache = false,
 ): Promise<Movie[]> {
-  return fetchCatalog(`${CINEMETA_CATALOG_URL}.json`, signal, bypassCache);
+  return fetchCatalog(
+    `${CINEMETA_BASE}/catalog/${type}/top.json`,
+    type,
+    signal,
+    bypassCache,
+  );
 }
 
-/** Searches movies by title using the Cinemeta catalog endpoint. */
-export async function searchMovie(
+/** Searches movies or series by title using the Cinemeta catalog endpoint. */
+export async function searchCatalog(
   query: string,
+  type: MediaType,
   signal?: AbortSignal,
   bypassCache = false,
 ): Promise<Movie[]> {
@@ -208,13 +311,42 @@ export async function searchMovie(
     return [];
   }
 
-  const url = `${CINEMETA_CATALOG_URL}/search=${encodeURIComponent(sanitized)}.json`;
-  return fetchCatalog(url, signal, bypassCache);
+  const url = `${CINEMETA_BASE}/catalog/${type}/top/search=${encodeURIComponent(sanitized)}.json`;
+  return fetchCatalog(url, type, signal, bypassCache);
 }
 
-/** Fetches detailed movie metadata (including TMDB moviedb_id) by IMDb ID. */
-export async function getMovieMeta(
+/** Searches both movies and series in parallel. */
+export async function searchAll(
+  query: string,
+  signal?: AbortSignal,
+  bypassCache = false,
+): Promise<{ movies: Movie[]; series: Movie[] }> {
+  const [moviesResult, seriesResult] = await Promise.allSettled([
+    searchCatalog(query, "movie", signal, bypassCache),
+    searchCatalog(query, "series", signal, bypassCache),
+  ]);
+
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  if (
+    moviesResult.status === "rejected" &&
+    seriesResult.status === "rejected"
+  ) {
+    throw moviesResult.reason;
+  }
+
+  return {
+    movies: moviesResult.status === "fulfilled" ? moviesResult.value : [],
+    series: seriesResult.status === "fulfilled" ? seriesResult.value : [],
+  };
+}
+
+/** Fetches detailed movie or series metadata (including TMDB moviedb_id and episodes) by IMDb ID. */
+export async function getMediaMeta(
   id: string,
+  type: MediaType,
   signal?: AbortSignal,
   bypassCache = false,
 ): Promise<Movie | null> {
@@ -223,7 +355,7 @@ export async function getMovieMeta(
     return null;
   }
 
-  const url = `${CINEMETA_BASE}/meta/movie/${encodeURIComponent(trimmed)}.json`;
+  const url = `${CINEMETA_BASE}/meta/${type}/${encodeURIComponent(trimmed)}.json`;
   if (!bypassCache) {
     const cached = metaCache.get(url);
     if (cached && cached.expiresAt > Date.now()) {
@@ -241,11 +373,15 @@ export async function getMovieMeta(
   }
 
   if (!response.ok) {
-    throw new Error("Failed to load movie details. Please try again.");
+    throw new Error(
+      type === "series"
+        ? "Failed to load series details. Please try again."
+        : "Failed to load movie details. Please try again.",
+    );
   }
 
   const data: CinemetaMetaResponse = await response.json();
-  const normalized = normalizeMovie(data.meta);
+  const normalized = normalizeMovie(data.meta, type);
 
   metaCache.set(url, {
     expiresAt: Date.now() + CACHE_TTL_MS,

@@ -1,24 +1,46 @@
 import type { Server } from "../types/movie";
 
-function validTmdbId(id?: number): number | null {
-  return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null;
+function validPositiveInt(value?: number): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
 }
 
 export const SERVERS: Server[] = [
   {
     name: "EmbedWave",
     note: "Built-in ad shield",
-    buildUrl: ({ tmdbId }) => {
-      const tmdb = validTmdbId(tmdbId);
-      return tmdb ? `https://embedwave.cc/embed/movie/${tmdb}` : null;
+    buildUrl: ({ type, tmdbId, season, episode }) => {
+      const tmdb = validPositiveInt(tmdbId);
+      if (!tmdb) {
+        return null;
+      }
+      if (type === "series") {
+        const s = validPositiveInt(season);
+        const e = validPositiveInt(episode);
+        return s && e
+          ? `https://embedwave.cc/embed/tv/${tmdb}/${s}/${e}`
+          : null;
+      }
+      return `https://embedwave.cc/embed/movie/${tmdb}`;
     },
   },
   {
     name: "VidZee",
     note: "Clean player",
-    buildUrl: ({ tmdbId }) => {
-      const tmdb = validTmdbId(tmdbId);
-      return tmdb ? `https://player.vidzee.wtf/embed/movie/${tmdb}` : null;
+    buildUrl: ({ type, tmdbId, season, episode }) => {
+      const tmdb = validPositiveInt(tmdbId);
+      if (!tmdb) {
+        return null;
+      }
+      if (type === "series") {
+        const s = validPositiveInt(season);
+        const e = validPositiveInt(episode);
+        return s && e
+          ? `https://player.vidzee.wtf/embed/tv/${tmdb}/${s}/${e}`
+          : null;
+      }
+      return `https://player.vidzee.wtf/embed/movie/${tmdb}`;
     },
   },
 ];

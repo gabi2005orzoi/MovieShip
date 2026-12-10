@@ -1,9 +1,19 @@
 import { useEffect, useState } from "react";
-import { Link, useLocation, useParams } from "react-router-dom";
-import type { Movie } from "../types/movie";
+import {
+  Link,
+  useLocation,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
+import type { Episode, MediaType, Movie } from "../types/movie";
 import { SERVERS } from "../constants/servers";
-import { getMovieMeta } from "../services/cinemeta";
+import { getMediaMeta } from "../services/cinemeta";
 import { Navbar } from "../components/Navbar";
+import { EpisodeList } from "../components/EpisodeList";
+
+interface MoviePageProps {
+  mediaType: MediaType;
+}
 
 interface MovieLocationState {
   movie?: Movie;
@@ -12,12 +22,19 @@ interface MovieLocationState {
 
 interface MetaState {
   forId: string | null;
+  forType: MediaType | null;
   forRetry: number;
   movie: Movie | null;
   error: string;
 }
 
+interface SeriesProgress {
+  season: number;
+  episode: number;
+}
+
 const PREFERRED_SERVER_KEY = "movieship:preferred-server";
+const SERIES_PROGRESS_PREFIX = "movieship:progress:";
 const PLAYER_TIMEOUT_MS = 10000;
 
 function isAbortError(err: unknown): boolean {
@@ -40,21 +57,69 @@ function savePreferredServer(name: string): void {
   }
 }
 
-export function MoviePage() {
+function readSeriesProgress(id: string): SeriesProgress | null {
+  try {
+    const raw = window.localStorage.getItem(`${SERIES_PROGRESS_PREFIX}${id}`);
+    if (!raw) {
+      return null;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+    const { season, episode } = parsed as Partial<SeriesProgress>;
+    if (
+      typeof season === "number" &&
+      Number.isInteger(season) &&
+      season > 0 &&
+      typeof episode === "number" &&
+      Number.isInteger(episode) &&
+      episode > 0
+    ) {
+      return { season, episode };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSeriesProgress(id: string, season: number, episode: number): void {
+  try {
+    window.localStorage.setItem(
+      `${SERIES_PROGRESS_PREFIX}${id}`,
+      JSON.stringify({ season, episode }),
+    );
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function parsePositiveIntParam(value: string | null): number | undefined {
+  if (!value || !/^\d+$/.test(value.trim())) {
+    return undefined;
+  }
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+export function MoviePage({ mediaType }: MoviePageProps) {
   const { id = "" } = useParams<{ id: string }>();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const locationState = location.state as MovieLocationState | null;
   const backTarget = locationState?.from ?? "/";
 
   const [retryCount, setRetryCount] = useState(0);
   const [metaState, setMetaState] = useState<MetaState>({
     forId: null,
+    forType: null,
     forRetry: 0,
     movie: null,
     error: "",
   });
   const [selectedServer, setSelectedServer] = useState<{
-    forId: string;
+    forKey: string;
     name: string;
   } | null>(null);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
@@ -64,6 +129,9 @@ export function MoviePage() {
   );
   const [failedPosterUrl, setFailedPosterUrl] = useState<string | null>(null);
 
+  const notFoundMessage =
+    mediaType === "series" ? "Series not found." : "Movie not found.";
+
   useEffect(() => {
     if (!id) {
       return;
@@ -72,62 +140,150 @@ export function MoviePage() {
     const controller = new AbortController();
     const bypassCache = retryCount > 0;
 
-    getMovieMeta(id, controller.signal, bypassCache)
+    getMediaMeta(id, mediaType, controller.signal, bypassCache)
       .then((meta) => {
         setMetaState({
           forId: id,
+          forType: mediaType,
           forRetry: retryCount,
           movie: meta,
-          error: meta ? "" : "Movie not found.",
+          error: meta ? "" : notFoundMessage,
         });
       })
       .catch((err) => {
         if (!isAbortError(err)) {
           setMetaState({
             forId: id,
+            forType: mediaType,
             forRetry: retryCount,
             movie: null,
             error:
-              err instanceof Error ? err.message : "Failed to load movie.",
+              err instanceof Error
+                ? err.message
+                : mediaType === "series"
+                  ? "Failed to load series."
+                  : "Failed to load movie.",
           });
         }
       });
 
     return () => controller.abort();
-  }, [id, retryCount]);
+  }, [id, mediaType, retryCount, notFoundMessage]);
 
   const metaLoading =
     Boolean(id) &&
-    (metaState.forId !== id || metaState.forRetry !== retryCount);
-  const resolvedMeta = metaState.forId === id ? metaState.movie : null;
-  const movie = resolvedMeta ?? locationState?.movie ?? null;
+    (metaState.forId !== id ||
+      metaState.forType !== mediaType ||
+      metaState.forRetry !== retryCount);
+  const resolvedMeta =
+    metaState.forId === id && metaState.forType === mediaType
+      ? metaState.movie
+      : null;
+  const previewMovie =
+    locationState?.movie &&
+    locationState.movie.id === id &&
+    locationState.movie.type === mediaType
+      ? locationState.movie
+      : null;
+  const movie = resolvedMeta ?? previewMovie;
   const metaError = metaLoading ? "" : metaState.error;
   const sourcesLoading = metaLoading && !movie?.moviedb_id;
 
+  const episodes = movie?.episodes ?? [];
+  const episodesBySeason = new Map<number, Episode[]>();
+  const seasons: number[] = [];
+
+  if (mediaType === "series") {
+    for (const ep of episodes) {
+      let list = episodesBySeason.get(ep.season);
+      if (!list) {
+        list = [];
+        episodesBySeason.set(ep.season, list);
+        seasons.push(ep.season);
+      }
+      list.push(ep);
+    }
+  }
+
+  const urlSeason = parsePositiveIntParam(searchParams.get("s"));
+  const urlEpisode = parsePositiveIntParam(searchParams.get("e"));
+  const savedProgress =
+    mediaType === "series" && id ? readSeriesProgress(id) : null;
+
+  const requestedSeason =
+    urlSeason ?? savedProgress?.season ?? seasons[0] ?? 1;
+  const activeSeason =
+    seasons.length > 0
+      ? seasons.includes(requestedSeason)
+        ? requestedSeason
+        : seasons[0]
+      : requestedSeason;
+
+  const seasonEpisodes = episodesBySeason.get(activeSeason) ?? [];
+  const requestedEpisode =
+    urlEpisode ??
+    (savedProgress && savedProgress.season === activeSeason
+      ? savedProgress.episode
+      : undefined) ??
+    seasonEpisodes[0]?.episode ??
+    1;
+  const activeEpisodeObj =
+    seasonEpisodes.find((ep) => ep.episode === requestedEpisode) ??
+    seasonEpisodes[0] ??
+    null;
+  const activeEpisode = activeEpisodeObj?.episode ?? requestedEpisode;
+
+  const currentEpisodeIndex =
+    mediaType === "series"
+      ? episodes.findIndex(
+          (ep) => ep.season === activeSeason && ep.episode === activeEpisode,
+        )
+      : -1;
+  const prevEpisode =
+    currentEpisodeIndex > 0 ? episodes[currentEpisodeIndex - 1] : null;
+  const nextEpisode =
+    currentEpisodeIndex >= 0 && currentEpisodeIndex < episodes.length - 1
+      ? episodes[currentEpisodeIndex + 1]
+      : null;
+
   useEffect(() => {
-    document.title = movie?.name ? `${movie.name} — MovieShip` : "MovieShip";
-  }, [movie?.name]);
+    if (!movie?.name) {
+      document.title = "MovieShip";
+    } else if (mediaType === "series") {
+      document.title = `${movie.name} S${activeSeason}E${activeEpisode} — MovieShip`;
+    } else {
+      document.title = `${movie.name} — MovieShip`;
+    }
+  }, [movie?.name, mediaType, activeSeason, activeEpisode]);
 
   const availableServers = SERVERS.map((server) => ({
     name: server.name,
     note: server.note,
     url: server.buildUrl({
+      type: mediaType,
       imdbId: id,
       tmdbId: movie?.moviedb_id,
+      season: mediaType === "series" ? activeSeason : undefined,
+      episode: mediaType === "series" ? activeEpisode : undefined,
     }),
   })).filter(
     (item): item is { name: string; note: string | undefined; url: string } =>
       Boolean(item.url),
   );
 
+  const serverScopeKey = `${mediaType}:${id}`;
   const selectedServerName =
-    selectedServer?.forId === id ? selectedServer.name : readPreferredServer();
+    selectedServer?.forKey === serverScopeKey
+      ? selectedServer.name
+      : readPreferredServer();
   const activeServer =
     availableServers.find((s) => s.name === selectedServerName) ??
     availableServers[0];
   const embedUrl = activeServer?.url ?? "";
 
-  const sandboxScopeKey = activeServer ? `${id}:${activeServer.name}` : "";
+  const sandboxScopeKey = activeServer
+    ? `${mediaType}:${id}:${activeServer.name}`
+    : "";
   const sandboxEnabled = sandboxDisabledFor !== sandboxScopeKey;
 
   const playerKey = embedUrl
@@ -153,7 +309,7 @@ export function MoviePage() {
   }, [playerKey, loadedKey, sourcesLoading]);
 
   function handleSelectServer(name: string) {
-    setSelectedServer({ forId: id, name });
+    setSelectedServer({ forKey: serverScopeKey, name });
     savePreferredServer(name);
   }
 
@@ -169,15 +325,35 @@ export function MoviePage() {
     handleSelectServer(availableServers[nextIndex].name);
   }
 
+  function selectEpisode(season: number, episode: number) {
+    if (id) {
+      saveSeriesProgress(id, season, episode);
+    }
+    setSearchParams(
+      { s: String(season), e: String(episode) },
+      { replace: true, state: location.state },
+    );
+  }
+
+  function handleSelectSeason(seasonNum: number) {
+    const firstEp = episodesBySeason.get(seasonNum)?.[0]?.episode ?? 1;
+    selectEpisode(seasonNum, firstEp);
+  }
+
   const showPoster = Boolean(movie?.poster && failedPosterUrl !== movie.poster);
+  const seasonCountLabel =
+    mediaType === "series" && seasons.length > 0
+      ? `${seasons.length} ${seasons.length === 1 ? "Season" : "Seasons"}`
+      : undefined;
   const metaParts = [
     movie?.releaseInfo,
+    seasonCountLabel,
     movie?.runtime,
     movie?.genres?.slice(0, 3).join(" / "),
   ].filter(Boolean);
 
   return (
-    <div className="min-h-screen bg-black text-neutral-100">
+    <div className="min-h-screen overflow-x-hidden bg-black text-neutral-100">
       <Navbar
         rightSlot={
           <Link
@@ -193,10 +369,10 @@ export function MoviePage() {
         {!movie && !metaLoading ? (
           <div className="rounded-sm border border-neutral-800 bg-neutral-950 px-6 py-12 text-center">
             <p className="mb-4 text-sm text-neutral-300">
-              {metaError || "Movie not found."}
+              {metaError || notFoundMessage}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3">
-              {metaError && metaError !== "Movie not found." && (
+              {metaError && metaError !== notFoundMessage && (
                 <button
                   type="button"
                   onClick={() => setRetryCount((c) => c + 1)}
@@ -209,7 +385,7 @@ export function MoviePage() {
                 to="/"
                 className="inline-block rounded-sm bg-yellow-400 px-4 py-2 text-xs font-semibold text-black hover:bg-yellow-300"
               >
-                Browse movies
+                Browse catalog
               </Link>
             </div>
           </div>
@@ -291,15 +467,21 @@ export function MoviePage() {
                 </div>
               )}
 
-              <div className="relative aspect-video w-full overflow-hidden border border-neutral-800 bg-neutral-950">
+              <div
+                className={
+                  !sourcesLoading && activeServer
+                    ? "relative w-full overflow-hidden border border-neutral-800 bg-neutral-950 pt-[56.25%]"
+                    : "relative w-full overflow-hidden rounded-b-sm border border-neutral-800 bg-neutral-950 pt-[56.25%]"
+                }
+              >
                 {showSpinner && (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60">
+                  <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/60">
                     <span className="h-6 w-6 animate-spin rounded-full border-2 border-neutral-800 border-t-yellow-400" />
                   </div>
                 )}
 
                 {!sourcesLoading && availableServers.length === 0 ? (
-                  <div className="flex h-full w-full items-center justify-center px-4 text-center text-sm text-neutral-400">
+                  <div className="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-neutral-400">
                     No streaming sources available for this title.
                   </div>
                 ) : (
@@ -308,9 +490,15 @@ export function MoviePage() {
                     <iframe
                       key={playerKey}
                       src={embedUrl}
-                      title={movie?.name ?? id}
+                      title={
+                        mediaType === "series"
+                          ? `${movie?.name ?? id} S${activeSeason}E${activeEpisode}`
+                          : (movie?.name ?? id)
+                      }
+                      width="100%"
+                      height="100%"
                       onLoad={() => setLoadedKey(playerKey)}
-                      className="h-full w-full border-0"
+                      className="absolute inset-0 block h-full w-full max-h-full max-w-full border-0"
                       allowFullScreen
                       allow="autoplay; fullscreen; encrypted-media; picture-in-picture; accelerometer; gyroscope"
                       referrerPolicy="no-referrer"
@@ -337,6 +525,9 @@ export function MoviePage() {
                         {activeServer.name}
                       </span>
                       {activeServer.note ? ` · ${activeServer.note}` : ""}
+                      {mediaType === "series"
+                        ? ` · S${activeSeason}E${activeEpisode}`
+                        : ""}
                     </span>
                   )}
 
@@ -353,8 +544,26 @@ export function MoviePage() {
               )}
             </section>
 
+            {mediaType === "series" && (
+              <EpisodeList
+                seasons={seasons}
+                activeSeason={activeSeason}
+                activeEpisode={activeEpisode}
+                activeEpisodeObj={activeEpisodeObj}
+                seasonEpisodes={seasonEpisodes}
+                episodesBySeason={episodesBySeason}
+                prevEpisode={prevEpisode}
+                nextEpisode={nextEpisode}
+                loading={metaLoading}
+                onSelectSeason={handleSelectSeason}
+                onSelectEpisode={selectEpisode}
+              />
+            )}
+
             <section
-              aria-label="Movie details"
+              aria-label={
+                mediaType === "series" ? "Series details" : "Movie details"
+              }
               className="mt-8 grid items-start gap-6 sm:grid-cols-[150px_1fr]"
             >
               {showPoster && (
@@ -396,7 +605,7 @@ export function MoviePage() {
                     {Boolean(movie?.director?.length) && (
                       <div className="flex gap-3">
                         <dt className="w-16 shrink-0 text-neutral-500">
-                          Director
+                          {mediaType === "series" ? "Creator" : "Director"}
                         </dt>
                         <dd className="text-neutral-200">
                           {movie?.director?.join(", ")}

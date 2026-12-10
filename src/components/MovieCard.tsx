@@ -4,17 +4,22 @@ import type { Movie } from "../types/movie";
 
 interface MovieCardProps {
   movie: Movie;
+  showTypeBadge?: boolean;
 }
 
-export function MovieCard({ movie }: MovieCardProps) {
+export function MovieCard({ movie, showTypeBadge = false }: MovieCardProps) {
   const location = useLocation();
   const [failedPosterUrl, setFailedPosterUrl] = useState<string | null>(null);
   const showPoster = Boolean(movie.poster && failedPosterUrl !== movie.poster);
   const from = `${location.pathname}${location.search}`;
+  const targetPath =
+    movie.type === "series"
+      ? `/series/${encodeURIComponent(movie.id)}`
+      : `/movie/${encodeURIComponent(movie.id)}`;
 
   return (
     <Link
-      to={`/movie/${encodeURIComponent(movie.id)}`}
+      to={targetPath}
       state={{ movie, from }}
       className="group flex flex-col gap-2 text-left focus:outline-none"
     >
@@ -32,6 +37,18 @@ export function MovieCard({ movie }: MovieCardProps) {
           <div className="flex h-full w-full items-center justify-center px-3 text-center text-xs text-neutral-600">
             No poster
           </div>
+        )}
+
+        {showTypeBadge && (
+          <span
+            className={
+              movie.type === "series"
+                ? "absolute left-1.5 top-1.5 rounded-sm border border-yellow-400/50 bg-black/85 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-yellow-300"
+                : "absolute left-1.5 top-1.5 rounded-sm border border-neutral-700 bg-black/85 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-neutral-300"
+            }
+          >
+            {movie.type === "series" ? "Series" : "Movie"}
+          </span>
         )}
 
         {movie.imdbRating && (
